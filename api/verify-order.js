@@ -1,4 +1,3 @@
-// POCKFUME — Cashfree Payment Verification + Neon Status Update
 
 const https = require("https");
 const { Pool } = require("pg");
@@ -8,7 +7,8 @@ const pool = new Pool({
     process.env.DATABASE_URL ||
     process.env.STORAGE_URL ||
     process.env.POSTGRES_URL,
-  ssl: { rejectUnauthorized: false }
+  ssl: { rejectUnauthorized: false },
+  max: 3
 });
 
 function cashfreeRequest(path) {
@@ -48,12 +48,12 @@ function cashfreeRequest(path) {
             response.statusCode >= 300
           ) {
             console.error(
-              "Cashfree verification error:",
+              "Cashfree HTTP status:",
               response.statusCode
             );
 
             return reject(
-              new Error("Unable to verify payment")
+              new Error("Unable to verify payment with Cashfree")
             );
           }
 
@@ -73,7 +73,7 @@ function cashfreeRequest(path) {
   });
 }
 
-module.exports = async (req, res) => {
+module.exports = async function handler(req, res) {
   res.setHeader("Cache-Control", "no-store");
 
   if (req.method !== "GET") {
@@ -93,6 +93,8 @@ module.exports = async (req, res) => {
     process.env.POSTGRES_URL;
 
   if (!appId || !secret || !databaseUrl) {
+    console.error("Payment configuration is missing");
+
     return res.status(500).json({
       error: "Payment or database configuration is missing"
     });
@@ -109,14 +111,74 @@ module.exports = async (req, res) => {
   }
 
   try {
-    // 1. Fetch the order directly from Cashfree.
+    // 1. Check that the order exists in Neon.
+    const dbResult = await pool.query(
+      `SELECT order_id, amount, payment_status
+       FROM orders
+       WHERE order_id = $1
+       LIMIT 1`,
+      [orderId]
+    );
+
+    if (dbResult.rowCount === 0) {
+      return res.status(404).json({
+        error: "Order not found"
+      });
+    }
+
+    const dbOrder = dbResult.rows[0];
+    const expectedAmount = Number(dbOrder.amount);
+
+    if (
+      !Number.isFinite(expectedAmount) ||
+      expectedAmount <= 0
+    ) {
+      console.error("Invalid stored order amount:", orderId);
+
+      return res.status(500).json({
+        error: "Stored order amount is invalid"
+      });
+    }
+
+    // 2. Fetch order directly from Cashfree.
     const result = await cashfreeRequest(
       "/pg/orders/" + encodeURIComponent(orderId)
     );
 
     if (result.order_id !== orderId) {
       return res.status(502).json({
-        error: "Payment order could not be verified"
+        error: "Cashfree order reference did not match"
+      });
+    }
+
+    // 3. Verify amount against Neon.
+    const cashfreeAmount = Number(result.order_amount);
+    const cashfreeCurrency = result.order_currency;
+
+    if (
+      !Number.isFinite(cashfreeAmount) ||
+      Math.abs(cashfreeAmount - expectedAmount) > 0.01
+    ) {
+      console.error("Order amount mismatch:", {
+        orderId,
+        neonAmount: expectedAmount,
+        cashfreeAmount
+      });
+
+      return res.status(409).json({
+        error: "Order amount mismatch. Manual review required."
+      });
+    }
+
+    // 4. Verify currency.
+    if (cashfreeCurrency !== "INR") {
+      console.error("Currency mismatch:", {
+        orderId,
+        cashfreeCurrency
+      });
+
+      return res.status(409).json({
+        error: "Order currency mismatch"
       });
     }
 
@@ -126,43 +188,70 @@ module.exports = async (req, res) => {
 
     const paid = orderStatus === "PAID";
 
-    // 2. Update Neon only when Cashfree confirms payment.
-    if (paid) {
+    const currentDbStatus = String(
+      dbOrder.payment_status || ""
+    ).toUpperCase();
+
+    // 5. Protect cancelled and refunded orders.
+    if (
+      paid &&
+      ["CANCELLED", "REFUNDED", "CHARGEBACK"].includes(
+        currentDbStatus
+      )
+    ) {
+      console.error("Terminal order status:", {
+        orderId,
+        currentDbStatus
+      });
+
+      return res.status(409).json({
+        orderId,
+        orderStatus,
+        paid: false,
+        error: "Manual payment-status review required"
+      });
+    }
+
+    // 6. Update Neon only after Cashfree confirms PAID.
+    if (paid && currentDbStatus !== "PAID") {
       const updateResult = await pool.query(
         `UPDATE orders
          SET payment_status = 'PAID'
          WHERE order_id = $1
-           AND payment_status IS DISTINCT FROM 'PAID'
-         RETURNING order_id`,
+           AND UPPER(COALESCE(payment_status, ''))
+               NOT IN ('CANCELLED', 'REFUNDED', 'CHARGEBACK')
+         RETURNING order_id, payment_status`,
         [orderId]
       );
 
-      // Do not report success if the order wasn't recorded in Neon.
       if (updateResult.rowCount === 0) {
-        const existingOrder = await pool.query(
-          `SELECT order_id, payment_status
+        const latest = await pool.query(
+          `SELECT payment_status
            FROM orders
            WHERE order_id = $1
            LIMIT 1`,
           [orderId]
         );
 
-        if (
-          existingOrder.rowCount === 0 ||
-          existingOrder.rows[0].payment_status !== "PAID"
-        ) {
-          return res.status(404).json({
-            error: "Order not found in the order database"
+        const latestStatus = String(
+          latest.rows[0]?.payment_status || ""
+        ).toUpperCase();
+
+        if (latestStatus !== "PAID") {
+          return res.status(409).json({
+            error: "Order status changed; manual review required"
           });
         }
       }
     }
 
-    // 3. Return the verified Cashfree status.
+    // 7. Return verified payment status.
     return res.status(200).json({
-      orderId: result.order_id,
+      orderId,
       orderStatus,
-      paid
+      paid,
+      amount: cashfreeAmount,
+      currency: cashfreeCurrency
     });
 
   } catch (error) {
