@@ -1,8 +1,7 @@
+
 const crypto = require("crypto");
 const { Pool } = require("pg");
 
-// Disable automatic body parsing so Cashfree's signature
-// can be verified against the original request body.
 module.exports.config = {
   api: {
     bodyParser: false
@@ -22,30 +21,26 @@ function readRawBody(req) {
   return new Promise((resolve, reject) => {
     const chunks = [];
 
-    req.on("data", chunk => {
-      chunks.push(Buffer.from(chunk));
-    });
-
-    req.on("end", () => {
-      resolve(Buffer.concat(chunks).toString("utf8"));
-    });
-
+    req.on("data", chunk => chunks.push(Buffer.from(chunk)));
+    req.on("end", () =>
+      resolve(Buffer.concat(chunks).toString("utf8"))
+    );
     req.on("error", reject);
   });
 }
 
 function verifySignature(secret, timestamp, rawBody, signature) {
-  const expectedSignature = crypto
+  const expected = crypto
     .createHmac("sha256", secret)
     .update(timestamp + rawBody)
     .digest("base64");
 
-  const received = Buffer.from(signature, "utf8");
-  const expected = Buffer.from(expectedSignature, "utf8");
+  const receivedBuffer = Buffer.from(signature, "utf8");
+  const expectedBuffer = Buffer.from(expected, "utf8");
 
   return (
-    received.length === expected.length &&
-    crypto.timingSafeEqual(received, expected)
+    receivedBuffer.length === expectedBuffer.length &&
+    crypto.timingSafeEqual(receivedBuffer, expectedBuffer)
   );
 }
 
@@ -54,14 +49,10 @@ module.exports = async function handler(req, res) {
 
   if (req.method !== "POST") {
     res.setHeader("Allow", "POST");
-
-    return res.status(405).json({
-      error: "Method not allowed"
-    });
+    return res.status(405).json({ error: "Method not allowed" });
   }
 
   const secret = process.env.CASHFREE_SECRET_KEY;
-
   const databaseUrl =
     process.env.DATABASE_URL ||
     process.env.STORAGE_URL ||
@@ -69,23 +60,20 @@ module.exports = async function handler(req, res) {
 
   if (!secret || !databaseUrl) {
     console.error("Cashfree webhook configuration is missing");
-
     return res.status(500).json({
       error: "Server configuration missing"
     });
   }
 
   try {
-    // 1. Read the original, unparsed request body.
+    // 1. Read original request body.
     const rawBody = await readRawBody(req);
 
     if (!rawBody) {
-      return res.status(400).json({
-        error: "Empty webhook body"
-      });
+      return res.status(400).json({ error: "Empty webhook body" });
     }
 
-    // 2. Obtain Cashfree's signature headers.
+    // 2. Verify Cashfree signature.
     const signature = req.headers["x-webhook-signature"];
     const timestamp = req.headers["x-webhook-timestamp"];
 
@@ -98,23 +86,14 @@ module.exports = async function handler(req, res) {
       });
     }
 
-    // 3. Verify authenticity before processing the event.
-    if (
-      !verifySignature(
-        secret,
-        timestamp,
-        rawBody,
-        signature
-      )
-    ) {
+    if (!verifySignature(secret, timestamp, rawBody, signature)) {
       console.error("Invalid Cashfree webhook signature");
-
       return res.status(401).json({
         error: "Invalid webhook signature"
       });
     }
 
-    // 4. Parse the verified event.
+    // 3. Parse verified event.
     let event;
 
     try {
@@ -125,7 +104,6 @@ module.exports = async function handler(req, res) {
       });
     }
 
-    // Ignore other event types.
     if (event.type !== "PAYMENT_SUCCESS_WEBHOOK") {
       return res.status(200).json({
         received: true,
@@ -134,13 +112,15 @@ module.exports = async function handler(req, res) {
     }
 
     const orderId = event.data?.order?.order_id;
-    const paymentStatus =
-      event.data?.payment?.payment_status;
+    const payment = event.data?.payment;
+    const paymentStatus = payment?.payment_status;
+    const paymentAmount = payment?.payment_amount;
+    const paymentCurrency =
+      payment?.payment_currency ||
+      event.data?.order?.order_currency;
+    const cfPaymentId = payment?.cf_payment_id;
 
-    const paymentAmount =
-      event.data?.payment?.payment_amount;
-
-    // 5. Validate the order and payment details.
+    // 4. Validate order ID.
     if (
       typeof orderId !== "string" ||
       !/^pockfume_[A-Za-z0-9_]+$/.test(orderId)
@@ -153,10 +133,12 @@ module.exports = async function handler(req, res) {
     if (paymentStatus !== "SUCCESS") {
       return res.status(200).json({
         received: true,
+        orderId,
         message: "Payment is not successful"
       });
     }
 
+    // 5. Validate payment amount.
     const receivedAmount = Number(paymentAmount);
 
     if (
@@ -165,19 +147,24 @@ module.exports = async function handler(req, res) {
       !Number.isFinite(receivedAmount) ||
       receivedAmount <= 0
     ) {
-      console.error(
-        "Invalid payment amount for order:",
-        orderId
-      );
-
       return res.status(400).json({
         error: "Invalid payment amount"
       });
     }
 
-    // 6. Check the stored order amount and update its status.
-    // Amounts are compared in rupees, allowing for minor
-    // decimal precision differences.
+    // 6. Validate currency.
+    if (paymentCurrency !== "INR") {
+      console.error("Unexpected or missing payment currency:", {
+        orderId,
+        paymentCurrency
+      });
+
+      return res.status(400).json({
+        error: "Invalid or missing payment currency"
+      });
+    }
+
+    // 7. Check order in PostgreSQL.
     const client = await pool.connect();
 
     try {
@@ -194,12 +181,8 @@ module.exports = async function handler(req, res) {
       if (orderResult.rowCount === 0) {
         await client.query("ROLLBACK");
 
-        console.error(
-          "Order not found in database:",
-          orderId
-        );
+        console.error("Order not found:", orderId);
 
-        // Return an error so Cashfree can retry delivery.
         return res.status(500).json({
           error: "Order not found; retry webhook later"
         });
@@ -208,6 +191,7 @@ module.exports = async function handler(req, res) {
       const order = orderResult.rows[0];
       const storedAmount = Number(order.amount);
 
+      // 8. Match Cashfree amount with database amount.
       if (
         !Number.isFinite(storedAmount) ||
         Math.abs(storedAmount - receivedAmount) > 0.01
@@ -217,7 +201,8 @@ module.exports = async function handler(req, res) {
         console.error("Payment amount mismatch:", {
           orderId,
           expectedAmount: storedAmount,
-          receivedAmount
+          receivedAmount,
+          cfPaymentId
         });
 
         return res.status(400).json({
@@ -225,8 +210,7 @@ module.exports = async function handler(req, res) {
         });
       }
 
-      // Repeated success webhooks are safe to process.
-      // An already-paid order remains paid.
+      // 9. Prevent duplicate payment processing.
       if (order.payment_status === "PAID") {
         await client.query("COMMIT");
 
@@ -238,6 +222,27 @@ module.exports = async function handler(req, res) {
         });
       }
 
+      // 10. Do not revive cancelled or refunded orders.
+      const currentStatus =
+        String(order.payment_status || "").toUpperCase();
+
+      if (
+        ["CANCELLED", "REFUNDED", "CHARGEBACK"].includes(currentStatus)
+      ) {
+        await client.query("ROLLBACK");
+
+        console.error("Terminal order status:", {
+          orderId,
+          currentStatus,
+          cfPaymentId
+        });
+
+        return res.status(409).json({
+          error: "Manual review required for this order"
+        });
+      }
+
+      // 11. Update payment status.
       const updateResult = await client.query(
         `UPDATE orders
          SET payment_status = 'PAID'
@@ -248,9 +253,12 @@ module.exports = async function handler(req, res) {
 
       await client.query("COMMIT");
 
-      console.log("Payment verified and order updated:", {
-        orderId: updateResult.rows[0].order_id,
-        paymentStatus: updateResult.rows[0].payment_status
+      console.log("Payment verified:", {
+        orderId,
+        paymentStatus: "PAID",
+        cfPaymentId: cfPaymentId || null,
+        amount: receivedAmount,
+        currency: paymentCurrency
       });
 
       return res.status(200).json({
@@ -262,10 +270,7 @@ module.exports = async function handler(req, res) {
       try {
         await client.query("ROLLBACK");
       } catch (rollbackError) {
-        console.error(
-          "Database rollback failed:",
-          rollbackError.message
-        );
+        console.error("Rollback failed:", rollbackError.message);
       }
 
       throw dbError;
@@ -275,10 +280,7 @@ module.exports = async function handler(req, res) {
     }
 
   } catch (error) {
-    console.error(
-      "Cashfree webhook processing error:",
-      error.message
-    );
+    console.error("Webhook processing error:", error.message);
 
     return res.status(500).json({
       error: "Webhook processing failed"
