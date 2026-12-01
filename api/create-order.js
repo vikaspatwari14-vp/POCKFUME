@@ -1,6 +1,5 @@
-
 // POCKFUME — Cashfree + PostgreSQL Order Creation
-// File location: api/create-order.js
+// Updated pricing and shipping: ₹60 shipping except Pick Any 4 (free shipping).
 
 const { Pool } = require("pg");
 
@@ -14,6 +13,8 @@ const pool = new Pool({
   ssl: { rejectUnauthorized: false }
 });
 
+const SHIPPING_CHARGE = 60;
+
 // Individual perfume prices
 const PRODUCTS = {
   "Night Volt": 249,
@@ -26,7 +27,7 @@ const PRODUCTS = {
 // Combo prices
 const COMBOS = {
   "Signature Duo": {
-    price: 399,
+    price: 450,
     fixed: true,
     description: "For Her + For Him"
   },
@@ -35,8 +36,9 @@ const COMBOS = {
     count: 2
   },
   "Pick Any 4 Combo": {
-    price: 599,
-    count: 4
+    price: 700,
+    count: 4,
+    freeShipping: true
   }
 };
 
@@ -67,9 +69,7 @@ module.exports = async function handler(req, res) {
 
   if (req.method !== "POST") {
     res.setHeader("Allow", "POST");
-    return res.status(405).json({
-      error: "Method not allowed."
-    });
+    return res.status(405).json({ error: "Method not allowed." });
   }
 
   const appId = process.env.CASHFREE_APP_ID;
@@ -91,7 +91,6 @@ module.exports = async function handler(req, res) {
     const name = clean(body.customerName);
     const email = clean(body.customerEmail);
     const phone = clean(body.customerPhone, 10);
-
     const address = body.address || {};
 
     const line1 = clean(address.line1);
@@ -101,7 +100,6 @@ module.exports = async function handler(req, res) {
     const state = clean(address.state);
     const pincode = clean(address.pincode, 6);
 
-    // Validate customer details
     if (
       !name ||
       !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ||
@@ -124,7 +122,6 @@ module.exports = async function handler(req, res) {
       });
     }
 
-    // Validate cart
     if (
       !Array.isArray(body.items) ||
       body.items.length < 1 ||
@@ -135,8 +132,9 @@ module.exports = async function handler(req, res) {
       });
     }
 
-    let total = 0;
+    let subtotal = 0;
     let totalQty = 0;
+    let hasPickAny4 = false;
     const descriptions = [];
 
     for (const item of body.items) {
@@ -144,34 +142,26 @@ module.exports = async function handler(req, res) {
       const qty = Number(item.qty);
 
       if (!Number.isInteger(qty) || qty < 1 || qty > 99) {
-        return res.status(400).json({
-          error: "Invalid product quantity."
-        });
+        return res.status(400).json({ error: "Invalid product quantity." });
       }
 
       totalQty += qty;
 
-      // Individual perfume
       if (PRODUCTS[product] !== undefined) {
-        total += PRODUCTS[product] * qty;
+        subtotal += PRODUCTS[product] * qty;
         descriptions.push(`${product} x${qty}`);
         continue;
       }
 
-      // Combo products
       if (COMBOS[product]) {
         const combo = COMBOS[product];
 
-        // Signature Duo is a fixed combo
         if (combo.fixed) {
-          total += combo.price * qty;
-          descriptions.push(
-            `${product} (${combo.description}) x${qty}`
-          );
+          subtotal += combo.price * qty;
+          descriptions.push(`${product} (${combo.description}) x${qty}`);
           continue;
         }
 
-        // Validate selected fragrances for Pick Any combos
         const choices = Array.isArray(item.choices)
           ? item.choices.map(choice => clean(choice, 60))
           : [];
@@ -191,10 +181,9 @@ module.exports = async function handler(req, res) {
           });
         }
 
-        total += combo.price * qty;
-        descriptions.push(
-          `${product} (${choices.join(", ")}) x${qty}`
-        );
+        subtotal += combo.price * qty;
+        if (combo.freeShipping) hasPickAny4 = true;
+        descriptions.push(`${product} (${choices.join(", ")}) x${qty}`);
         continue;
       }
 
@@ -203,79 +192,69 @@ module.exports = async function handler(req, res) {
       });
     }
 
-    if (total <= 0 || total > 100000) {
-      return res.status(400).json({
-        error: "Invalid order total."
-      });
+    if (subtotal <= 0 || subtotal > 100000) {
+      return res.status(400).json({ error: "Invalid order total." });
     }
 
-    // Generate unique order ID
+    // Free shipping applies when the cart contains the Pick Any 4 combo.
+    const shippingCharge = hasPickAny4 ? 0 : SHIPPING_CHARGE;
+    const total = subtotal + shippingCharge;
+
+    if (total > 100000) {
+      return res.status(400).json({ error: "Invalid order total." });
+    }
+
     const orderId =
-      "pockfume_" +
-      Date.now() +
-      "_" +
-      Math.random().toString(36).slice(2, 8);
+      "pockfume_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8);
 
-    const productText = descriptions.join("; ").slice(0, 250);
-    const fullAddress = [line1, line2, landmark]
-      .filter(Boolean)
-      .join(", ");
+    const productText = (
+      descriptions.join("; ") +
+      `; Shipping: ${shippingCharge === 0 ? "FREE (Pick Any 4)" : `₹${shippingCharge}`}`
+    ).slice(0, 250);
 
-    // Create Cashfree payment order
-    const paymentResponse = await fetch(
-      "https://api.cashfree.com/pg/orders",
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Accept: "application/json",
-          "x-client-id": appId,
-          "x-client-secret": secret,
-          "x-api-version": "2025-01-01"
+    const fullAddress = [line1, line2, landmark].filter(Boolean).join(", ");
+
+    const paymentResponse = await fetch("https://api.cashfree.com/pg/orders", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+        "x-client-id": appId,
+        "x-client-secret": secret,
+        "x-api-version": "2025-01-01"
+      },
+      body: JSON.stringify({
+        order_id: orderId,
+        order_amount: Number(total.toFixed(2)),
+        order_currency: "INR",
+        customer_details: {
+          customer_id: "pf_" + phone,
+          customer_name: name,
+          customer_email: email,
+          customer_phone: phone
         },
-        body: JSON.stringify({
-          order_id: orderId,
-          order_amount: Number(total.toFixed(2)),
-          order_currency: "INR",
+        order_meta: {
+          return_url:
+            "https://pockfume.com/payment-status.html?order_id={order_id}"
+        },
+        order_note: productText
+      })
+    });
 
-          customer_details: {
-            customer_id: "pf_" + phone,
-            customer_name: name,
-            customer_email: email,
-            customer_phone: phone
-          },
+    const payment = await paymentResponse.json().catch(() => ({}));
 
-          order_meta: {
-            return_url:
-              "https://pockfume.com/payment-status.html?order_id={order_id}"
-          },
-
-          order_note: productText
-        })
-      }
-    );
-
-    const payment = await paymentResponse
-      .json()
-      .catch(() => ({}));
-
-    if (
-      !paymentResponse.ok ||
-      !payment.payment_session_id
-    ) {
+    if (!paymentResponse.ok || !payment.payment_session_id) {
       console.error(
         "Cashfree order creation failed:",
         paymentResponse.status,
         payment.type || "",
         payment.code || ""
       );
-
       return res.status(502).json({
         error: "Unable to create payment. Please try again."
       });
     }
 
-    // Save order in PostgreSQL
     await pool.query(
       `INSERT INTO orders (
         order_id,
@@ -311,21 +290,17 @@ module.exports = async function handler(req, res) {
       ]
     );
 
-    // Send payment session to website
     return res.status(200).json({
       success: true,
       orderId,
       paymentSessionId: payment.payment_session_id,
+      subtotal,
+      shippingCharge,
       amount: total,
       currency: "INR"
     });
-
   } catch (error) {
-    console.error(
-      "POCKFUME order creation error:",
-      error.message
-    );
-
+    console.error("POCKFUME order creation error:", error.message);
     return res.status(500).json({
       error: "Unable to prepare your order. Please try again."
     });
